@@ -18,7 +18,9 @@ pipx install "git+https://github.com/wuweierzhi666/runcode.git"
 runcode init
 ```
 
-按提示填写 API Key、模型 ID 和可选的 Anthropic 兼容接口地址。之后在任意项目目录运行：
+首次运行 `runcode` 时，若尚未配置，会自动打开交互向导：选择官方或兼容接口 → 填写模型 ID → 隐藏输入密钥 → 确认保存。也可以随时运行 `runcode config` 修改配置，回车可保留原值。按 Ctrl+C 可取消。
+
+配置后在任意项目目录运行：
 
 ```sh
 cd your-project
@@ -56,3 +58,7 @@ python -m runcode --help
 ```
 
 核心运行逻辑位于 `runcode/code.py`，命令入口位于 `runcode/cli.py`，配置加载位于 `runcode/config.py`。`runcode/skills/` 是随包分发的内置技能，根目录 `skills/` 是项目级技能；同步维护两处同名技能时应保持内容一致。
+
+## 终端界面
+
+默认显示回复、简短的工具执行记录和耗时，错误与权限确认始终可见。运行 `runcode --verbose` 可查看完整工具预览、hook 日志和 Token 用量；也可设置 `RUNCODE_VERBOSE=1`。普通问候无需扫描项目。

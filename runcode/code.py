@@ -48,6 +48,7 @@ PERSIST_THRESHOLD = 30000
 CONTINUATION_PROMPT = "Continue from the previous response. Do not repeat completed work."
 PROMPT = "\033[36m› \033[0m"
 CLI_ACTIVE = False
+VERBOSE = os.getenv("RUNCODE_VERBOSE", "").lower() in ("1", "true", "yes")
 
 # ── Encoding Helpers ──
 #
@@ -104,9 +105,10 @@ def setup_console():
             kernel32.SetConsoleCP(65001)
         except Exception:
             pass
-    for stream in (sys.stdout, sys.stderr, sys.stdin):
+    for stream in (sys.stdout, sys.stderr):
         try:
-            stream.reconfigure(encoding=ENCODING, errors="replace")
+            stream.reconfigure(encoding=ENCODING, errors="replace",
+                               line_buffering=True, write_through=True)
         except Exception:
             pass
 
@@ -262,6 +264,8 @@ def ui_log_text(tag: str, text: str, color: str = "\033[90m") -> str:
 
 def ui_log(tag: str, text: str, color: str = "\033[90m") -> None:
     """打印统一事件日志行。"""
+    if not VERBOSE and tag in ("hook", "token"):
+        return
     print(ui_log_text(tag, text, color))
 
 
@@ -286,6 +290,13 @@ def _tool_arg_summary(name: str, args: dict) -> str:
 def ui_tool_call(index: int, name: str, args: dict) -> str:
     """树状工具调用行：└ (1) $ bash  <命令>"""
     glyph, color = TOOL_GLYPHS.get(name, _DEFAULT_GLYPH)
+    if not VERBOSE:
+        label = {"bash": "执行", "read_file": "读取", "write_file": "写入",
+                 "edit_file": "修改", "glob": "查找", "load_skill": "加载技能"}.get(name, name)
+        desc = " ".join(str(_tool_arg_summary(name, args)).split())
+        if len(desc) > 100:
+            desc = desc[:97] + "…"
+        return f"  \033[90m· {label}  {desc}\033[0m"
     line = (f"  \033[90m└\033[0m \033[90m({index})\033[0m "
             f"{color}{glyph} {name}\033[0m")
     desc = _tool_arg_summary(name, args)
@@ -297,6 +308,10 @@ def ui_tool_call(index: int, name: str, args: dict) -> str:
 def ui_tool_output(output, max_lines: int = 6) -> None:
     """在工具行下方缩进打印输出预览（折叠预览，超出部分省略）。"""
     preview = str(output).strip()
+    if not VERBOSE:
+        if not preview.startswith(("Error:", "MCP error:", "Permission denied")):
+            return
+        max_lines = 3
     if not preview:
         return
     lines = preview.splitlines()
@@ -308,12 +323,11 @@ def ui_tool_output(output, max_lines: int = 6) -> None:
 
 
 def ui_turn_footer(elapsed: float) -> str:
-    """回合结束行：✓ 完成 + 耗时 + 累计 token。"""
-    parts = [f"\033[32m✓\033[0m \033[2m完成\033[0m",
-             f"\033[2m{ui_duration(elapsed)}\033[0m"]
-    if _SESSION_TOKENS.input_tokens > 0:
-        parts.append(f"\033[2m{_SESSION_TOKENS.format_total()}\033[0m")
-    return "  " + "  ".join(parts)
+    """Keep the default footer short; detailed mode includes usage."""
+    parts = [ui_duration(elapsed)]
+    if VERBOSE and _SESSION_TOKENS.input_tokens > 0:
+        parts.append(_SESSION_TOKENS.format_total())
+    return "  \033[2m" + " · ".join(parts) + "\033[0m"
 
 
 def terminal_print(text: str):
@@ -614,7 +628,9 @@ def load_skill(name: str) -> str:
 # ── Prompt Assembly ──
 
 PROMPT_SECTIONS = {
-    "identity": "You are a coding agent. Act, don't explain.",
+    "identity": "You are a coding agent. Complete the user's requested work. "
+                "For greetings and conversation, reply directly without tools. "
+                "Only inspect files or execute commands when relevant to the user's request.",
     "tools": "Available tools: bash, read_file, write_file, edit_file, glob, "
              "todo_write, task, load_skill, compact, "
              "create_task, list_tasks, get_task, claim_task, complete_task, "
@@ -623,7 +639,11 @@ PROMPT_SECTIONS = {
              "request_shutdown, request_plan, review_plan, "
              "create_worktree, remove_worktree, keep_worktree, "
              "connect_mcp. MCP tools are prefixed mcp__{server}__{tool}.",
-    "workspace": f"Working directory: {WORKDIR}",
+    "workspace": f"Working directory: {WORKDIR}. "
+                 f"Platform: {sys.platform}. Shell for the bash tool: "
+                 + ("Windows cmd.exe (not PowerShell or Bash). Use dir instead of ls; "
+                    "use Windows-compatible commands."
+                    if sys.platform == "win32" else "system /bin/sh."),
     "memory": "Relevant memories are injected below when available.",
 }
 
@@ -664,6 +684,8 @@ def run_bash(command: str, cwd: Path = None,
         r = subprocess.run(command, shell=True, cwd=cwd or WORKDIR,
                            capture_output=True, timeout=120)
         out = decode_bytes(r.stdout + r.stderr).strip()
+        if r.returncode:
+            return f"Error: command exited with code {r.returncode}\n{out[:50000]}"
         return out[:50000] if out else "(no output)"
     except subprocess.TimeoutExpired:
         return "Error: Timeout (120s)"
@@ -1306,6 +1328,7 @@ def spawn_subagent(description: str) -> str:
             ui_log("token", f"(子Agent) {_SESSION_TOKENS.format_last(response.usage)}")
             _SESSION_TOKENS.add(response.usage)
         messages.append({"role": "assistant", "content": response.content})
+        print_assistant_content(response.content)
         if not has_tool_use(response.content):
             break
         results = []
@@ -2237,8 +2260,9 @@ def agent_loop(messages: list, context: dict):
                 messages[:] = reactive_compact(messages)
                 state.has_attempted_reactive_compact = True
                 continue
-            messages.append({"role": "assistant", "content": [
-                {"type": "text", "text": f"[Error] {type(e).__name__}: {e}"}]})
+            error_content = [{"type": "text", "text": f"[Error] {type(e).__name__}: {e}"}]
+            messages.append({"role": "assistant", "content": error_content})
+            print_assistant_content(error_content)
             return
 
         if response.stop_reason == "max_tokens":
@@ -2248,6 +2272,7 @@ def agent_loop(messages: list, context: dict):
                 ui_log("max_tokens", f"retry with {max_tokens}", "\033[33m")
                 continue
             messages.append({"role": "assistant", "content": response.content})
+            print_assistant_content(response.content)
             if state.recovery_count < MAX_RECOVERY_RETRIES:
                 messages.append({"role": "user", "content": CONTINUATION_PROMPT})
                 state.recovery_count += 1
@@ -2257,6 +2282,7 @@ def agent_loop(messages: list, context: dict):
         max_tokens = DEFAULT_MAX_TOKENS
         state.has_escalated = False
         messages.append({"role": "assistant", "content": response.content})
+        print_assistant_content(response.content)
         if not has_tool_use(response.content):
             trigger_hooks("Stop", messages)
             return
@@ -2311,15 +2337,15 @@ def agent_loop(messages: list, context: dict):
         messages.append({"role": "user", "content": build_user_content(results)})
 
 
-def print_turn_assistants(messages: list, turn_start: int):
-    """Print assistant text blocks with a subtle visual prefix."""
-    for msg in messages[turn_start:]:
-        if msg.get("role") != "assistant":
-            continue
-        for block in msg.get("content", []):
-            if getattr(block, "type", None) == "text" and block.text.strip():
-                text = block.text.rstrip("\n")
-                terminal_print(text)
+def print_assistant_content(content):
+    """Display SDK text blocks, serialized blocks and error messages immediately."""
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    for block in content or []:
+        kind = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+        text = block.get("text", "") if isinstance(block, dict) else getattr(block, "text", "")
+        if kind == "text" and text.strip():
+            terminal_print(text.rstrip("\n"))
 
 
 def cron_autorun_loop(history: list, context: dict):
@@ -2337,35 +2363,18 @@ def cron_autorun_loop(history: list, context: dict):
                     ui_log_text("cron", f"{job.prompt[:60]}", "\033[35m"))
             agent_loop(history, context)
             context.update(update_context(context, history))
-            print_turn_assistants(history, turn_start)
 
 
 def show_welcome():
-    """极简启动横幅，风格贴近 Claude Code。"""
-    inner_w = 42
-
-    def row(plain: str, styled: str = "") -> str:
-        content = styled or plain
-        pad = max(inner_w - _display_width(plain), 0)
-        left, right = pad // 2, pad - pad // 2
-        return ("  \033[90m│\033[0m" + " " * left + content + " " * right
-                + "\033[90m│\033[0m")
-
-    print()
-    print("  " + "\033[90m╭" + "─" * inner_w + "╮\033[0m")
-    print(row("runcode · AI 编程助手",
-              "\033[1;36mruncode\033[0m \033[2m· AI 编程助手\033[0m"))
-    print("  " + "\033[90m├" + "─" * inner_w + "┤\033[0m")
-    print(row("输入问题后按回车发送", "\033[2m输入问题后按回车发送\033[0m"))
-    print(row("行尾加 \\ 可换行继续输入", "\033[2m行尾加 \\ 可换行继续输入\033[0m"))
-    print(row("输入 q 退出", "\033[2m输入 \033[0m\033[33mq\033[0m\033[2m 退出\033[0m"))
-    print("  " + "\033[90m╰" + "─" * inner_w + "╯\033[0m")
-    print()
+    """Show session context without a large frame."""
+    print(f"\n  \033[1;36mRunCode\033[0m  \033[2m{MODEL}\033[0m")
+    print(f"  \033[90m{WORKDIR}\033[0m")
+    print("  \033[2m输入消息开始 · q 退出 · 行尾 \\ 换行\033[0m\n", flush=True)
 
 
 def main():
     """Main entry point for the runcode CLI."""
-    global TURN_COUNTER
+    global TURN_COUNTER, CLI_ACTIVE
     CLI_ACTIVE = True
 
     # 控制台切到 UTF-8，避免中文/特殊符号乱码
@@ -2380,8 +2389,6 @@ def main():
         readline.set_history_length(500)
 
     show_welcome()
-    print(ui_separator("会话开始"))
-    print()
 
     history = []
     context = update_context({}, [])
@@ -2395,7 +2402,9 @@ def main():
             # Multi-line input: lines ending with \ continue
             lines = []
             while True:
-                raw = input(ui_prompt() if not lines else ui_continuation_prompt())
+                # Flush the prompt explicitly before waiting on Windows console input.
+                print(ui_prompt() if not lines else ui_continuation_prompt(), end="", flush=True)
+                raw = input()
                 if raw.endswith("\\"):
                     lines.append(raw[:-1])
                     continue
@@ -2421,7 +2430,8 @@ def main():
             TURN_COUNTER -= 1
             continue
 
-        print(f"  {ui_separator(f'第 {TURN_COUNTER} 轮')}")
+        if VERBOSE:
+            print(f"  {ui_separator(f'第 {TURN_COUNTER} 轮')}")
         trigger_hooks("UserPromptSubmit", query)
         history.append({"role": "user", "content": query})
 
@@ -2429,7 +2439,6 @@ def main():
         with agent_lock:
             agent_loop(history, context)
             context = update_context(context, history)
-            print_turn_assistants(history, turn_start)
 
         elapsed = time.time() - turn_time
         inbox = consume_lead_inbox(route_protocol=True)
