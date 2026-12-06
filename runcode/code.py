@@ -15,16 +15,13 @@ except ImportError:
     READLINE_AVAILABLE = False
 
 from anthropic import Anthropic
-from dotenv import load_dotenv
+if __package__:
+    from .config import load_config, validate_config
+else:
+    from config import load_config, validate_config
 
-try:
-    load_dotenv(override=True, encoding="utf-8")
-except Exception:
-    try:
-        # 兼容 GBK 编码保存的 .env（中文 Windows 常见）
-        load_dotenv(override=True, encoding="gbk")
-    except Exception:
-        pass
+load_config()
+validate_config()
 if os.getenv("ANTHROPIC_BASE_URL"):
     os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
 
@@ -35,6 +32,7 @@ PRIMARY_MODEL = MODEL
 FALLBACK_MODEL = os.getenv("FALLBACK_MODEL_ID")
 
 SKILLS_DIR = WORKDIR / "skills"
+BUILTIN_SKILLS_DIR = Path(__file__).resolve().parent / "skills"
 TRANSCRIPT_DIR = WORKDIR / ".transcripts"
 TOOL_RESULTS_DIR = WORKDIR / ".task_outputs" / "tool-results"
 
@@ -441,8 +439,7 @@ def complete_task(task_id: str) -> str:
 
 # ── Worktree System ──
 
-# Worktree names become filesystem paths, so the teaching version keeps the
-# validation rules strict and reuses them for create/remove/keep.
+# Validate worktree names consistently before create/remove/keep operations.
 WORKTREES_DIR = WORKDIR / ".worktrees"
 WORKTREES_DIR.mkdir(exist_ok=True)
 
@@ -574,9 +571,11 @@ def _parse_frontmatter(text: str) -> tuple[dict, str]:
 
 def scan_skills():
     SKILL_REGISTRY.clear()
-    if not SKILLS_DIR.exists():
-        return
-    for directory in sorted(SKILLS_DIR.iterdir()):
+    directories = []
+    for base in (BUILTIN_SKILLS_DIR, SKILLS_DIR):
+        if base.is_dir():
+            directories.extend(sorted(base.iterdir()))
+    for directory in directories:
         if not directory.is_dir():
             continue
         manifest = directory / "SKILL.md"
@@ -1780,7 +1779,7 @@ threading.Thread(target=cron_scheduler_loop, daemon=True).start()
 # MCP is modeled as late-bound tools: connect first, then discovered server
 # tools are merged into the normal tool pool with mcp__server__tool names.
 class MCPClient:
-    """Discovers and calls tools on an MCP server (mock for teaching)."""
+    """Registry for local simulated MCP tools; no network transport is implemented."""
 
     def __init__(self, name: str):
         self.name = name

@@ -18,7 +18,10 @@ dependencies = [
 ]
 
 [project.scripts]
-runcode = "runcode.code:main"
+runcode = "runcode.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["runcode*"]
+
+[tool.setuptools.package-data]
+runcode = ["skills/**/*"]
